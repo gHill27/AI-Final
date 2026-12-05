@@ -36,6 +36,7 @@ and logs the run to `logs/`.
 | `setup_car.py` | sets up your car for the project, and checks it | nothing |
 | `drive.py` | keyboard driving, the live LiDAR view, recording | nothing |
 | `link.py` | the laptop's half of the link to the car; recordings | nothing |
+| `diagnose.py` | what happened on the link in a recording, or a 60 s link test (`--live CAR`) | nothing |
 | `mapping.py` | the map: scan matching, laps, MAP COMPLETE; localization on a saved map | nothing |
 | `map_track.py` | the map and the track from a mapping drive; the LiDAR's position | nothing |
 | `lidarsim.py` | a simulated LiDAR in a simulated room: the mapping's tests | nothing |

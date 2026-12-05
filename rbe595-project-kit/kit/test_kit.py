@@ -9,6 +9,8 @@ import io
 import json
 import os
 import pathlib
+import subprocess
+import sys
 import tempfile
 
 import numpy as np
@@ -275,6 +277,177 @@ def test_real_world_replay():
     true_lap = track.length / 0.8                  # the real world's clock is the wall's: 6x
     assert abs(out["lap_times"][1] * 6 - true_lap) < 0.15 * true_lap, out["lap_times"]
 
+
+def test_diagnose():
+    """diagnose.py names the right cause for each way the link can fail: the
+    laptop stops sending, commands get lost, commands arrive late. It times
+    each STALE by the car's clock, ignores the one after the laptop quits, and
+    calls a single short one harmless."""
+    import json
+    import diagnose
+    from link import EVENT, Recorder
+    from protocol import CommandGate, pack_cmd, pack_scan, pack_status, pack_sync
+
+    def drive(path, fault):
+        """20 s of commands every 50 ms, trouble from 10 s; the car's side as
+        carlink runs it: a gate updated 20 times a second, a status packet each
+        update, a log line at each change of state. The car keeps running 1.5 s
+        after the laptop's last command."""
+        recs = []                                  # (t, kind, payload); written in time order
+        log = lambda t, line: recs.append((t, EVENT, json.dumps(
+            {"event": "car_log", "line": line}).encode()))
+        arrivals = []                              # (t_arrive, seq, t_send)
+        for k in range(400):
+            t = 1000.0 + 0.05 * k
+            r = t - 1000.0
+            if k % 3 == 0:                         # the LiDAR keeps going whatever happens
+                recs.append((t + 0.01, "rx", pack_scan(k, t + 100.0, 0.135, -3.1, 0.017,
+                                                       [1000] * 360)))
+            if fault == "mute" and 10 <= r < 12:
+                continue
+            recs.append((t, "tx", pack_cmd(k + 1, t, 0.3, 0.45, True)))
+            if fault == "lost" and 10 <= r < 12:
+                continue
+            arrive = t + 0.005
+            if fault == "late" and 10 <= r < 12:
+                arrive = t + 0.45
+            if fault == "blip" and 10 <= r < 10.3:
+                arrive = 1010.30                   # held back, then all at once
+            arrivals.append((arrive, k + 1, t))
+        gate = CommandGate(cap=0.5)
+        i, state = 0, None
+        for j in range(430):                       # car updates, to 21.5 s
+            tc = 1000.025 + 0.05 * j
+            while i < len(arrivals) and arrivals[i][0] <= tc:
+                ta, seq, ts = arrivals[i]
+                gate.receive((seq, ts, 0.3, 0.45, True), ta)
+                recs.append((ta + 0.005, "rx", pack_sync(seq, ts, ta + 100.0)))
+                i += 1
+            _, steer, throttle, st = gate.output(tc)
+            if st != state:
+                log(tc + 0.01, f"[carlink] {CommandGate.NAMES[st]}  (steer {steer:+.2f}, "
+                               f"throttle {throttle:+.2f})")
+                state = st
+            if gate.last is not None:
+                recs.append((tc + 0.006, "rx", pack_status(gate.last[1], gate.last[2],
+                                                           tc + 100.0, steer, throttle, st)))
+        rec = Recorder(path, {"kind": "drive", "car": "synthetic"})
+        for t, kind, payload in sorted(recs, key=lambda r: r[0]):
+            if kind == "tx":
+                rec.sent(payload, t=t)
+            elif kind == "rx":
+                rec.received(payload, t=t)
+            else:
+                rec._write(EVENT, payload, t)
+        rec.close()
+
+    # fault: (cause in second 10, how long the car stopped obeying [s], harmless?)
+    expect = {"mute": ("laptop sent few commands", 1.85, False),
+              "lost": ("commands lost on the way", 1.85, False),
+              "late": ("commands late", 0.30, False),
+              "blip": (None, 0.15, True)}
+    with tempfile.TemporaryDirectory() as d:
+        for fault, (cause, long, ok) in expect.items():
+            path = pathlib.Path(d) / f"{fault}.rbelog"
+            drive(path, fault)
+            meta, t0, sent, got, status, scans, events = diagnose.analyse(path)
+            states = diagnose.car_states(events)
+            t_end = max(x[0] for x in sent)
+            rows = diagnose.per_second(sent, got, status, scans, states, t_end)
+            if cause:
+                assert diagnose.classify(rows[10]) == cause, (fault, rows[10])
+            assert diagnose.classify(rows[15]) == "ok", (fault, rows[15])
+            # two STALEs in the car's log: the trouble, and the end of the drive
+            assert sum(1 for _, n in states if n == "STALE") == 2, (fault, states)
+            t_first = got[0][0] + diagnose.SETTLE
+            n_logged = sum(1 for t, n in states if n == "STALE" and t_first < t <= t_end)
+            spells = diagnose.stale_spells(status, t_first, t_end)
+            assert n_logged == len(spells) == 1, (fault, spells)
+            t, dur, driving = spells[0]
+            assert abs(t - 10.175) < 0.01 and abs(dur - long) < 0.01 and driving, (fault, spells)
+            assert diagnose.harmless(spells, n_logged, sent, got, t_first, t_end) == ok, fault
+        # the verdict, end to end
+        out = subprocess.run([sys.executable, str(HERE / "diagnose.py"),
+                              str(pathlib.Path(d) / "blip.rbelog")],
+                             capture_output=True, text=True, check=True).stdout
+        assert "STALE once, at 10.2 s, for 0.15 s, while driving" in out, out
+        assert "nothing to fix" in out, out
+        out = subprocess.run([sys.executable, str(HERE / "diagnose.py"),
+                              str(pathlib.Path(d) / "late.rbelog")],
+                             capture_output=True, text=True, check=True).stdout
+        assert "STALE once in" in out and "Mostly 'commands late'" in out, out
+        assert "hotspot" in out and "nothing to fix" not in out, out
+
+
+def test_keys():
+    """drive.py's keys: how late each one reaches the program, by the window
+    system's own clock; losing the window releases held keys."""
+    import time
+    import types
+    import warnings
+    import drive
+
+    class TkEvent:                               # Tk, GTK: .time in ms
+        def __init__(self, ms):
+            self.time = ms
+
+    class QtEvent:                               # Qt: .timestamp() in ms
+        def __init__(self, ms):
+            self.ms = ms
+
+        def timestamp(self):
+            return self.ms
+
+    def ev(key, gui):
+        return types.SimpleNamespace(key=key, guiEvent=gui)
+
+    assert drive.event_time(ev("a", None)) is None              # macOS: no time
+    assert drive.event_time(ev("a", TkEvent("??"))) is None
+    assert drive.event_time(ev("a", QtEvent(1500))) == 1.5
+    keys = drive.Keys()
+    base, t0 = 5_000_000, time.monotonic()       # the window system's clock [ms]
+
+    def ago(delay):                              # a key that happened `delay` s ago
+        return TkEvent(base + int((time.monotonic() - t0 - delay) * 1000))
+
+    keys.on_press(ev("up", ago(0.0)))            # on time: gives the clocks' offset
+    keys.on_release(ev("up", ago(0.0)))
+    assert keys.late() < 0.02 and keys.take() == ["up"]
+    keys.on_press(ev("right", ago(0.0)))
+    assert keys.held("right")
+    keys.on_release(ev("right", ago(2.0)))       # a release that took 2 s to come
+    assert 1.9 < keys.late() < 2.1 and keys.late() > drive.KEY_LATE
+    keys.on_press(ev(" ", ago(0.0)))             # on time again
+    assert keys.late() < 0.05
+    keys.on_press(ev("left", ago(0.0)))          # held, then the window loses the keyboard
+    keys.lose_focus()
+    assert keys.unfocused and not keys.held("left")
+    keys.on_press(ev("enter", ago(0.0)))         # clicked back, Enter
+    assert not keys.unfocused and keys.take()[-1] == "enter"
+    # Linux Tk names a key's release by its X name: Space goes down as " " and
+    # comes up as "space". Every Space must still count, and every [ too.
+    keys = drive.Keys()
+    for _ in range(3):
+        keys.on_press(ev(" ", ago(0.0)))
+        keys.on_release(ev("space", ago(0.0)))
+        time.sleep(drive.HELD_GRACE + 0.02)
+        keys.on_press(ev("[", ago(0.0)))
+        keys.on_release(ev("bracketleft", ago(0.0)))
+        time.sleep(drive.HELD_GRACE + 0.02)
+    assert keys.take() == [" ", "["] * 3
+    assert not keys.held(" ") and not keys.held("[")
+    keys.on_press(ev(" ", ago(0.0)))             # and Space never counts as key repeat
+    keys.on_press(ev(" ", ago(0.0)))
+    assert keys.take() == [" ", " "]
+    # the window waits while handling its events (here without a screen)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        view = drive.DriveView("test", CarModel.load("nominal"))
+        view.watch_focus(keys.lose_focus)        # no Tk here: nothing to watch
+        t = time.monotonic()
+        view.wait(0.05)
+        assert 0.04 < time.monotonic() - t < 0.5
+        view.plt.close("all")
 
 if __name__ == "__main__":
     for name, f in list(globals().items()):

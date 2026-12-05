@@ -1,10 +1,14 @@
-"""Training loops: DDPG/TD3 on both tasks, DQN on the pendulum.
+"""Training loops: DDPG/TD3/SAC on both tasks, DQN on the pendulum.
 
 Both return the trained agent and a log, one dict per evaluation. Both are
 one environment step, then one gradient step: nothing is parallel, so sample
 counts mean what they would mean on a real car.
 
 callback(k, agent), if given, runs at every step; the live demo draws from it.
+
+SAC explores by sampling its own policy, so `noise` does nothing for it, and its
+log has two more entries: the temperature alpha and the policy's entropy (nats,
+estimated on the last batch). Evaluation uses the actor's mean, for every agent.
 """
 
 import time
@@ -14,6 +18,13 @@ import torch
 
 from .agents import DQN, Replay, make_agent
 from .envs import Chicane, Pendulum
+
+
+def soft_stats(ag):
+    """SAC's temperature and entropy, for the logs; nothing for the others."""
+    if not hasattr(ag, "log_alpha"):
+        return {}
+    return dict(alpha=ag.alpha, entropy=ag.entropy, entropy_dims=ag.entropy_dims, width=ag.width)
 
 
 def train_pendulum(algo, seed, steps=30000, every=1000, noise=0.1, warm=1000, batch=256,
@@ -45,6 +56,8 @@ def train_pendulum(algo, seed, steps=30000, every=1000, noise=0.1, warm=1000, ba
             eps = max(0.05, 1.0 - (k - warm) / (0.3 * steps))
             idx = (np.array([rng.integers(ag.bins)]) if rng.random() < eps
                    else np.array([ag.greedy(o)]))
+        elif algo == "sac":
+            a = ag.explore(o)
         else:
             a = np.clip(policy(o) + noise * rng.standard_normal(1), -1, 1)
         if is_dqn:
@@ -68,7 +81,7 @@ def train_pendulum(algo, seed, steps=30000, every=1000, noise=0.1, warm=1000, ba
             log.append(dict(step=k, q=float(qhat.mean()),
                             G=float(env.realized(policy, fixed, ag.gamma).mean()),
                             ret=float(env.episode_return(policy, fixed).mean()),
-                            t=time.time() - t0, t_upd=t_update))
+                            t=time.time() - t0, t_upd=t_update, **soft_stats(ag)))
     return ag, log
 
 
@@ -90,6 +103,8 @@ def train_chicane(algo, seed, steps=60000, every=5000, noise=0.3, warm=2000, bat
         o = o.astype(np.float32)
         if k <= warm:
             a = rng.uniform(-1, 1, 2)
+        elif algo == "sac":
+            a = ag.explore(o)
         else:
             a = np.clip(ag.act(o) + noise * rng.standard_normal(2), -1, 1)
         x2, r, hit, fin = env.step(x, a, s)
@@ -109,5 +124,5 @@ def train_chicane(algo, seed, steps=60000, every=5000, noise=0.3, warm=2000, bat
             oe = env.observe(x_eval)[0].astype(np.float32)
             qhat = ag.q(oe, ag.act(oe))
             log.append(dict(step=k, q=float(qhat.mean()), episodes=episodes, crashes=crashes,
-                            t=time.time() - t0, **stats))
+                            t=time.time() - t0, **stats, **soft_stats(ag)))
     return ag, log

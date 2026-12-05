@@ -17,9 +17,13 @@ What it changes on the car, and why:
      if nobody has, this script makes the same edit;
   3. keeps the car's ROS 2 traffic on the car. By default ROS 2 talks to every
      machine on the Wi-Fi, so two cars on one network would steer each other;
-  4. restarts the car's software if 2 or 3 changed anything.
-Then it checks: the link, the LiDAR (rate, beams), the round trip, the drive
-battery and the tail light.
+  4. restarts the car's software if 2 or 3 changed anything;
+  5. turns off the car's Wi-Fi power saving, if it is on: a dozing radio
+     delivers commands late and in bursts, and the car's watchdog stops it.
+Then it checks: the car's steering and speed calibration, the link, the LiDAR
+(rate, beams), the round trip, the drive battery and the tail light. With
+--wheels-up it also checks that the wheels stand still at throttle 0, and turn
+the right way.
 """
 
 import argparse
@@ -177,6 +181,78 @@ def restart(car):
     fail("the DeepRacer service did not start. On the car: journalctl -u deepracer-core -b")
 
 
+CALIBRATION = "/opt/aws/deepracer/calibration.json"
+SPEED_CALIBRATION_HELP = """\
+   Fix it in the car's device console, with the car still on the box:
+     1. in a browser on the same Wi-Fi, open https://<your car's address> (accept the
+        certificate warning) and log in with the car's password;
+     2. open Calibration, then Calibrate speed, and follow its steps: first the
+        STOPPED value, until the wheels do not move at all; then the FORWARD
+        direction, until the wheels turn forwards; then the maximum speeds;
+     3. run this again:  python3 setup_car.py {car} --check --wheels-up"""
+
+
+def check_calibration(car):
+    """Print the car's stored servo and speed calibration, and flag values that
+    cannot be right. Returns the parsed calibration, or None."""
+    import json
+    step("the car's steering and speed calibration")
+    r = ssh(car, f"cat {CALIBRATION}", check=False)
+    try:
+        cal = json.loads(r.stdout)["Calibration"]
+        motor, servo = cal["Motor"], cal["Servo"]
+    except (ValueError, KeyError):
+        print(f"   could not read {CALIBRATION}: calibrate the car in its device console")
+        return None
+    us = lambda v: v / 1000.0                        # the file is in ns: print microseconds
+    print(f"   speed:    stopped {us(motor['mid']):.0f} us, ends "
+          f"{us(motor['min']):.0f} / {us(motor['max']):.0f} us, polarity {motor['polarity']:+d}")
+    print(f"   steering: centre  {us(servo['mid']):.0f} us, ends "
+          f"{us(servo['min']):.0f} / {us(servo['max']):.0f} us, polarity {servo['polarity']:+d}")
+    odd = []
+    for name, c in (("speed", motor), ("steering", servo)):
+        if not c["min"] < c["mid"] < c["max"]:
+            odd.append(f"{name}: the middle is not between the ends")
+        if not 1_380_000 <= c["mid"] <= 1_560_000:
+            odd.append(f"{name}: the middle ({us(c['mid']):.0f} us) is far from the usual "
+                       f"1450-1500 us")
+    for o in odd:
+        print(f"   SUSPICIOUS: {o}")
+    return cal
+
+
+def check_wifi(car, has_sudo, change):
+    """The car's Wi-Fi power saving: it makes the car's radio doze, and then
+    commands reach it late and in bursts, and its 0.2 s watchdog stops it.
+    Turn it off now (iw) and for good (NetworkManager), if allowed to change."""
+    step("Wi-Fi power saving")
+    r = ssh(car, "iw dev mlan0 get power_save 2>/dev/null || sudo -n iw dev mlan0 get power_save; "
+                 "nmcli -t -f NAME,DEVICE con show --active | grep ':mlan0$' | cut -d: -f1",
+            check=False)
+    lines = r.stdout.strip().splitlines()
+    state = next((ln.split(":")[-1].strip() for ln in lines if "Power save" in ln), "unknown")
+    con = next((ln for ln in lines if "Power save" not in ln), "")
+    print(f"   the car's: {state}")
+    if state == "on" and change and has_sudo and con:
+        ssh(car, f"sudo iw dev mlan0 set power_save off; "
+                 f"sudo nmcli con modify {shlex.quote(con)} 802-11-wireless.powersave 2", check=False)
+        print(f"   fixed: turned off, now and for the connection {con!r}")
+    elif state == "on":
+        print("   ON: commands may reach the car late. Run this script without --check to fix it.")
+    if sys.platform.startswith("linux"):           # this laptop's own Wi-Fi
+        try:
+            dev = subprocess.run(["iw", "dev"], capture_output=True, text=True, timeout=5).stdout
+            for name in [ln.split()[1] for ln in dev.splitlines() if ln.strip().startswith("Interface")]:
+                ps = subprocess.run(["iw", "dev", name, "get", "power_save"], capture_output=True,
+                                    text=True, timeout=5).stdout.strip()
+                print(f"   this laptop's ({name}): {ps.split(':')[-1].strip() or 'unknown'}")
+                if ps.endswith("on"):
+                    print(f"   ON: the car's scans and answers may reach this laptop late, in bursts.\n"
+                          f"   Turn it off: sudo iw dev {name} set power_save off  (until the next reboot)")
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
 def check_link(car, wheels_up):
     step("starting the link")
     try:
@@ -256,6 +332,22 @@ def wheels_up_test(link):
     for name, s in (("left", 0.8), ("right", -0.8), ("centre", 0.0)):
         print(f"   steering {name}")
         hold(s, 0.0, 1.0)
+    # Throttle 0 becomes the car's calibrated "stopped" pulse. If that is not
+    # the speed controller's neutral, the wheels turn at 0, and nothing the
+    # laptop sends (Space included) can stop them.
+    print("   throttle 0, live, for 2 s")
+    t_end = time.time() + 2.0
+    while time.time() < t_end:
+        link.poll()
+        link.set_command(0.0, 0.0, True)
+        time.sleep(0.05)
+    link.set_command(0.0, 0.0, False)
+    ans = input("   Were the wheels COMPLETELY still just now? [y/n] ")
+    if ans.strip().lower() != "y":
+        print("   The car's speed calibration is off: its 'stopped' value is not where its\n"
+              "   speed controller stops. Space cannot stop the car until this is fixed.")
+        print(SPEED_CALIBRATION_HELP.format(car=link.car))
+        return None
     print("\n   Now the throttle rises by 0.05 every second, from 0.10. Small throttles do\n"
           "   nothing at all: the speed controller ignores them. Press Enter THE MOMENT\n"
           "   the wheels start to turn.")
@@ -276,7 +368,8 @@ def wheels_up_test(link):
     ans = input(f"   The wheels started at about {start:.2f}. Did they spin FORWARD, the top of\n"
                 f"   each wheel moving towards the front of the car? [y/n] ")
     if ans.strip().lower() != "y":
-        print("   Tell the TA: the car's throttle calibration needs fixing first.")
+        print("   The car's speed calibration has the forward direction the wrong way round.")
+        print(SPEED_CALIBRATION_HELP.format(car=link.car))
         return None
     print(f"   good. Your car starts moving at a throttle of about {start:.2f} with the wheels\n"
           f"   in the air (a little more on the floor).")
@@ -295,6 +388,8 @@ def main():
         copy_files(a.car)
         if fix_system(a.car, has_sudo):
             restart(a.car)
+    check_calibration(a.car)
+    check_wifi(a.car, has_sudo, change=not a.check)
     ok = check_link(a.car, a.wheels_up)
     print("\nALL GOOD: your car is ready." if ok else "\nSOMETHING IS WRONG: see above.")
     sys.exit(0 if ok else 1)

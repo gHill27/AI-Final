@@ -22,7 +22,9 @@ Keys (click the window first, so that it gets them):
     Q or Esc        quit (the car stops)
 
 The car also stops by itself if this program freezes or the Wi-Fi drops for
-0.2 s (its watchdog), and the throttle never exceeds --cap.
+0.2 s (its watchdog), if your keys reach this program late (the window shows how
+late: "keys ... ms"), or if the window loses the keyboard (you clicked another
+window); and the throttle never exceeds --cap.
 
 Every drive is recorded to logs/: every LiDAR scan and every command, with
 their times. Recordings are small (about 5 kB/s) and replay without the car.
@@ -30,6 +32,7 @@ their times. Recordings are small (about 5 kB/s) and replay without the car.
 
 import argparse
 import datetime
+import os
 import pathlib
 import signal
 import sys
@@ -42,10 +45,22 @@ sys.path.insert(0, str(HERE))
 from actuation import CarModel  # noqa: E402
 from link import STATE_NAMES, CarLink, Recorder, replay  # noqa: E402
 
+# Linux: keep the desktop's input method (ibus) away from the window. It is
+# there for typing other scripts; for arrow keys it only adds a delay, and on
+# some laptops, with a key held down, that delay grew to seconds (Dec 2026).
+if sys.platform.startswith("linux"):
+    os.environ["XMODIFIERS"] = "@im=none"
+
 RATE = 20.0                 # commands per second
 STEER_RAMP = 1.0 / 0.25     # full lock in 0.25 s
 HELD_GRACE = 0.08           # s: a release followed this quickly by a press is key repeat
+KEY_LATE = 0.3              # s: a key reaching us later than this stops the car
 KEYS = ("up", "down", "left", "right", "enter", " ", "escape", "q", "[", "]", "m", "z")
+# One name per key. matplotlib names a key by its character when it has one,
+# else by its X name; on Linux, Tk gives the character for presses only, so
+# Space goes down as " " and comes up as "space" (and [ as "bracketleft").
+KEY_NAMES = {"space": " ", "bracketleft": "[", "bracketright": "]", "return": "enter"}
+NEVER_REPEAT = (" ", "q", "escape")     # STOP and quit: every press counts
 
 
 def next_setpoint(sp, direction, start, step, cap):
@@ -59,23 +74,72 @@ def next_setpoint(sp, direction, start, step, cap):
     return float(np.clip(round(sp + direction * step, 3), -cap, cap))
 
 
+def key_name(ev):
+    k = (ev.key or "").lower()
+    return KEY_NAMES.get(k, k)
+
+
+def event_time(ev):
+    """When the key went down or up [s], by the window system's own clock
+    (Tk, GTK: guiEvent.time; Qt: guiEvent.timestamp(); in ms), or None."""
+    ge = getattr(ev, "guiEvent", None)
+    t = getattr(ge, "time", None)
+    if t is None and callable(getattr(ge, "timestamp", None)):
+        try:
+            t = ge.timestamp()
+        except Exception:                   # noqa: BLE001
+            t = None
+    return t / 1000.0 if isinstance(t, int) and t > 0 else None
+
+
 class Keys:
     """Which keys are held, robust to key repeat: some systems repeat a held
-    key as press, press, ...; others as release+press pairs."""
+    key as press, press, ...; others as release+press pairs.
+
+    Also how late keys reach us: each key event carries the time the window
+    system saw it. Its difference to our clock is constant (the clocks'
+    offset) plus the delay; the smallest difference seen is the offset."""
 
     def __init__(self):
         self.pressed, self.released = {}, {}
         self.queue = []
+        self.offset = None                  # [s] fastest (now - event time) so far
+        self.lag, self.t_lag = 0.0, -1.0    # how late the latest key came, and when
+        self.unfocused = False              # the window lost the keyboard
+
+    def _clock(self, ev):
+        t = event_time(ev)
+        if t is None:
+            return
+        now = time.monotonic()
+        d = now - t
+        if self.offset is None or d < self.offset or d - self.offset > 1e4:   # new, or wrapped
+            self.offset = d
+        self.lag, self.t_lag = d - self.offset, now
+
+    def late(self):
+        """How late the latest key reached us [s], if it came in the last 2 s."""
+        return self.lag if time.monotonic() - self.t_lag < 2.0 else 0.0
 
     def on_press(self, ev):
-        k = (ev.key or "").lower()
+        self._clock(ev)
+        self.unfocused = False
+        k = key_name(ev)
         repeat = k in self.pressed and self.pressed[k] > self.released.get(k, -1)
         self.pressed[k] = time.monotonic()
-        if not repeat and time.monotonic() - self.released.get(k, -1) > HELD_GRACE:
+        if k in NEVER_REPEAT or (not repeat
+                                 and time.monotonic() - self.released.get(k, -1) > HELD_GRACE):
             self.queue.append(k)
 
     def on_release(self, ev):
-        self.released[(ev.key or "").lower()] = time.monotonic()
+        self._clock(ev)
+        self.released[key_name(ev)] = time.monotonic()
+
+    def lose_focus(self, *_):
+        """The window lost the keyboard: its key releases will never come, so
+        nothing counts as held any more."""
+        self.pressed, self.released = {}, {}
+        self.unfocused = True
 
     def held(self, k):
         p = self.pressed.get(k, -1)
@@ -152,6 +216,21 @@ class DriveView:
         self.banner.set_color(banner_color)
         self.fig.canvas.draw_idle()
         self.fig.canvas.flush_events()
+
+    def wait(self, seconds):
+        """Let the window handle its events (keys, redraws) while we wait, as
+        they come, rather than in a batch at the next update."""
+        if seconds > 0.001:
+            self.fig.canvas.start_event_loop(seconds)
+        else:
+            self.fig.canvas.flush_events()
+
+    def watch_focus(self, on_lost):
+        """Call on_lost when the window loses the keyboard (Tk windows only,
+        the usual ones on Linux and Windows)."""
+        tk = getattr(self.fig.canvas, "get_tk_widget", None)
+        if tk is not None:
+            tk().bind("<FocusOut>", on_lost, add="+")
 
 
 class MapView(DriveView):
@@ -248,6 +327,8 @@ def drive(a):
     keys = Keys()
     view.fig.canvas.mpl_connect("key_press_event", keys.on_press)
     view.fig.canvas.mpl_connect("key_release_event", keys.on_release)
+    view.watch_focus(keys.lose_focus)
+    stopped_why = None                      # why the car stopped by itself, for the banner
     armed, setpoint, steer, trim = False, 0.0, 0.0, 0.0
     marks, t0, last_scan = 0, time.time(), None
     period, t_next, t_draw = 1.0 / RATE, time.monotonic(), 0.0
@@ -276,7 +357,19 @@ def drive(a):
                     view.toggle_zoom()
                 if rec and k in KEYS:
                     rec.event("key", key=k, armed=armed, setpoint=setpoint, trim=trim,
-                              mark=marks if k == "m" else None)
+                              mark=marks if k == "m" else None, late=round(keys.lag, 3))
+                if k == "enter":
+                    stopped_why = None
+            # Keys that come late, or not at all, are not the driver's keys any more:
+            # stop the car (Enter, once the keys come on time again, goes on).
+            late = keys.late()
+            why = (f"KEYS ARRIVE {late:.1f} s LATE" if late > KEY_LATE else
+                   "THE WINDOW LOST THE KEYBOARD" if keys.unfocused else None)
+            if why and armed:
+                armed, setpoint, stopped_why = False, 0.0, why
+                print(f"{why}: the car is stopped. Click the drive window, then Enter.")
+                if rec:
+                    rec.event("keys_stop", why=why, late=round(late, 3))
             target = float(keys.held("left")) - float(keys.held("right"))
             steer += np.clip(target * a.steer_max - steer, -STEER_RAMP * period,
                              STEER_RAMP * period)
@@ -312,15 +405,18 @@ def drive(a):
                 age = (time.time() - last_scan.t) * 1000 if last_scan else float("nan")
                 rtt = (link.clock.rtt or float("nan")) * 1000
                 size = rec.size() / 1e3 if rec else 0
+                keys_ms = (f"{keys.late() * 1000:4.0f} ms" if keys.offset is not None else "  ?")
                 hud = (f"{'GO' if armed else 'STOPPED':8s} car: {gate}\n"
                        f"throttle {setpoint:+.2f} (cap {a.cap:.2f})  steer {steer + trim:+.2f}"
                        f"  trim {trim:+.2f}\n"
                        f"LiDAR {link.scan_rate():4.1f}/s, {age:4.0f} ms old   "
-                       f"round trip {rtt:3.0f} ms   battery {bat}\n"
+                       f"round trip {rtt:3.0f} ms   keys {keys_ms}   battery {bat}\n"
                        + (f"rec {time.time() - t0:5.0f} s  {size:6.0f} kB  marks {marks}"
                           if rec else "not recording"))
                 if not link.alive():
                     banner, color = "NO LINK: the car is not answering", "tab:red"
+                elif stopped_why and not armed:
+                    banner, color = f"{stopped_why}: STOPPED   (click here, Enter)", "tab:red"
                 elif mapper is not None and not armed_once:
                     banner, color = "park in the start box, then Enter: the map starts", "0.4"
                 elif mapper is not None:
@@ -344,7 +440,7 @@ def drive(a):
             t_next += period
             delay = t_next - time.monotonic()
             if delay > 0:
-                time.sleep(delay)
+                view.wait(delay)
             else:
                 t_next = time.monotonic()
     except KeyboardInterrupt:

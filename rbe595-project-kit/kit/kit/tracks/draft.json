@@ -1,0 +1,9 @@
+{
+  "name": "draft",
+  "note": "A stand-in for the lab track until the map exists: a 15.6 m loop, 0.8 m wide, driven counterclockwise. Its centerline is a periodic spline through the points, smoothed to the lowest `harmonics` Fourier harmonics. s = 0 at the first point.",
+  "width": 0.8,
+  "harmonics": 7,
+  "points": [[0.0, 0.0], [1.2, 0.0], [2.4, 0.05], [3.4, 0.35], [4.1, 1.0], [4.3, 1.9],
+             [3.9, 2.7], [3.1, 3.0], [2.4, 2.75], [2.0, 2.15], [1.4, 1.75], [0.75, 2.0],
+             [0.2, 2.6], [-0.55, 2.75], [-1.2, 2.3], [-1.35, 1.4], [-1.05, 0.5], [-0.6, 0.08]]
+}

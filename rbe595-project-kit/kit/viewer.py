@@ -11,9 +11,17 @@ A controller may draw on the view by setting a `debug` dict on itself:
     debug["target"]    (x, y): a point it aims at
 """
 
+import os
+import sys
+
 import numpy as np
 
 from runlog import FRONT, REAR
+
+# Linux: keep the desktop's input method (ibus) away from the window: it delays
+# keys, Space included, by up to seconds on some laptops (see drive.py).
+if sys.platform.startswith("linux"):
+    os.environ["XMODIFIERS"] = "@im=none"
 
 
 class Viewer:
@@ -70,7 +78,8 @@ class Viewer:
         self.closed = True
 
     def _on_key(self, event):
-        self.key = (event.key or "").lower()
+        k = (event.key or "").lower()
+        self.key = {"space": " ", "return": "enter"}.get(k, k)    # one name per key
 
     def show_map(self, pts):
         """The map's points, faint, under the track (the real world)."""

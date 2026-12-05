@@ -1,0 +1,59 @@
+{
+  "name": "racer-3-7",
+  "note": "PLACEHOLDERS (VERIFY). The geometry is the DeepRacer's; the maps, time constants, delay and estimate are guesses until system ID and the bring-up measurements replace them. Steering sign measured on racer-1-1: + = left. Throttle: + = forward (carlink flips the DeepRacer's own sign); the car starts to move at 0.40 with the wheels up (racer-1-1, Nov 25), about 0.44 on carpet.",
+  "wheelbase": 0.165,
+  "width": 0.2,
+  "steer": {
+    "command": [
+      -1.0,
+      0.0,
+      1.0
+    ],
+    "delta_deg": [
+      -30.0,
+      0.0,
+      30.0
+    ]
+  },
+  "throttle": {
+    "command": [
+      0.0,
+      0.4,
+      1.0
+    ],
+    "speed": [
+      0.0,
+      0.0,
+      4.0
+    ],
+    "note": "start of motion 0.40, wheels up (setup_car.py); the speeds are placeholders until system ID"
+  },
+  "tau_delta": 0.04,
+  "tau_v": 0.3,
+  "delay": 0.05,
+  "a_max": 3.0,
+  "throttle_cap": 1.0,
+  "estimate": {
+    "rate_hz": 6.9,
+    "latency": 0.1,
+    "sigma_xy": 0.02,
+    "sigma_theta_deg": 1.0,
+    "sigma_v": 0.05
+  },
+  "uncertainty": {
+    "steer_offset_deg": 1.5,
+    "steer_gain": 0.05,
+    "speed_gain": 0.05,
+    "tau_v": 0.2,
+    "delay": 0.02
+  },
+  "lidar": {
+    "x": 0.098,
+    "y": -0.094,
+    "yaw_deg": 178.36,
+    "min_range": 0.25,
+    "beam_order": -1,
+    "note": "calibrated from drive-racer-3-7-20261205-182733.rbelog (map_track.py)"
+  },
+  "throttle_start_wheels_up": 0.4
+}
